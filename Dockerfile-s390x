@@ -1,0 +1,95 @@
+# Copyright 2020 the Velero contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# linux/s390x build of the Velero image.
+#
+# The binary build section is identical to Dockerfile: the builder stage is
+# pinned to $BUILDPLATFORM and CGO is disabled, so the s390x binaries are
+# cross-compiled natively on the build host -- no emulation involved.
+#
+# Only the packing base differs. Dockerfile packs into
+# paketobuildpacks/ubuntu-noble-run-tiny, which is published for amd64 and
+# arm64 only. distroless/static-debian12 is the closest published equivalent
+# for s390x: same distroless shape (no shell, no package manager), ships CA
+# certificates, tzdata and the netbase /etc files. Since the three binaries are
+# fully static, nothing else from the packing base is loaded at runtime.
+
+# Velero binary build section
+FROM --platform=$BUILDPLATFORM golang:1.26-trixie AS velero-builder
+
+ARG GOPROXY
+ARG BIN
+ARG PKG
+ARG VERSION
+ARG REGISTRY
+ARG GIT_SHA
+ARG GIT_TREE_STATE
+ARG TARGETOS
+ARG TARGETARCH
+ARG TARGETVARIANT
+
+ENV CGO_ENABLED=0 \
+    GO111MODULE=on \
+    GOPROXY=${GOPROXY} \
+    GOOS=${TARGETOS} \
+    GOARCH=${TARGETARCH} \
+    GOARM=${TARGETVARIANT} \
+    LDFLAGS="-X ${PKG}/pkg/buildinfo.Version=${VERSION} -X ${PKG}/pkg/buildinfo.GitSHA=${GIT_SHA} -X ${PKG}/pkg/buildinfo.GitTreeState=${GIT_TREE_STATE} -X ${PKG}/pkg/buildinfo.ImageRegistry=${REGISTRY}"
+
+WORKDIR /go/src/github.com/vmware-tanzu/velero
+
+COPY . /go/src/github.com/vmware-tanzu/velero
+
+RUN mkdir -p /output/usr/bin && \
+    export GOARM=$( echo "${GOARM}" | cut -c2-) && \
+    go build -o /output/${BIN} \
+    -ldflags "${LDFLAGS}" ${PKG}/cmd/${BIN} && \
+    go build -o /output/velero-restore-helper \
+    -ldflags "${LDFLAGS}" ${PKG}/cmd/velero-restore-helper && \
+    go build -o /output/velero-helper \
+    -ldflags "${LDFLAGS}" ${PKG}/cmd/velero-helper && \
+    go clean -modcache -cache
+
+# The cnb account and its home directory come from the paketo stack on
+# amd64/arm64. Recreate them with the same uid/gid so a pod that pins the
+# numeric id, or code that resolves $HOME, behaves the same on every arch.
+# Built on $BUILDPLATFORM: the files are plain text, not arch specific.
+FROM --platform=$BUILDPLATFORM golang:1.26-trixie AS rootfs-builder
+
+RUN set -eux; \
+    mkdir -p /rootfs/etc /rootfs/home/cnb; \
+    printf '%s\n' \
+      'root:x:0:0:root:/root:/sbin/nologin' \
+      'nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin' \
+      'cnb:x:1002:1001::/home/cnb:/sbin/nologin' \
+      > /rootfs/etc/passwd; \
+    printf '%s\n' \
+      'root:x:0:' \
+      'nobody:x:65534:' \
+      'tty:x:5:' \
+      'staff:x:50:' \
+      'cnb:x:1001:' \
+      > /rootfs/etc/group; \
+    chown 1002:1001 /rootfs/home/cnb; \
+    chmod 0750 /rootfs/home/cnb
+
+# Velero image packing section
+FROM gcr.io/distroless/static-debian12:latest
+
+LABEL maintainer="Xun Jiang <xun.jiang@broadcom.com>"
+
+COPY --from=rootfs-builder /rootfs /
+COPY --from=velero-builder /output /
+
+USER cnb:cnb

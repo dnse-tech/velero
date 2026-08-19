@@ -1,0 +1,135 @@
+name: Build s390x mirror image (velero)
+
+# Cross-builds the linux/s390x Velero image and folds it together with
+# upstream's prebuilt linux/amd64 + linux/arm64 + windows/amd64 image into a
+# multiarch manifest published under ghcr.io/dnse-tech. Upstream layers are
+# never rebuilt, only re-referenced, so those manifests stay byte for byte the
+# official Velero release.
+#
+# Velero is pure Go (CGO_ENABLED=0) and its builder stage is pinned to
+# $BUILDPLATFORM, so the s390x binaries are cross-compiled on the X64 runner.
+# No QEMU, no emulated compile.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Velero release version to mirror (must exist upstream for amd64/arm64)"
+        required: true
+        default: "v1.18.2"
+  push:
+    tags:
+      # e.g. v1.18.2-s390x
+      - "v[0-9]+.[0-9]+.[0-9]+-s390x"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  UPSTREAM_REGISTRY: docker.io/velero
+  TARGET_REGISTRY: ghcr.io/dnse-tech
+  IMAGE: velero
+  PKG: github.com/vmware-tanzu/velero
+
+jobs:
+  mirror-s390x:
+    name: Cross-build s390x and merge with upstream
+    runs-on: [self-hosted, X64, "os:ubuntu-24.04"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          v="${{ github.event.inputs.version }}"
+          [ -z "$v" ] && v="${GITHUB_REF_NAME%-s390x}"
+          case "$v" in v[0-9]*) ;; *) echo "unusable version '$v'" >&2; exit 1 ;; esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          # The release commit the upstream image was built from, so the
+          # buildinfo baked into our leg matches the other two.
+          echo "sha=$(git rev-parse "$v^{commit}")" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push s390x image
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GIT_SHA: ${{ steps.ver.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # This branch is the release tag plus Dockerfile-s390x and this
+          # workflow, nothing else. Refuse to build if that stopped being true,
+          # otherwise the s390x leg would not match the source of the other two.
+          git merge-base --is-ancestor "${VERSION}" HEAD
+          changed=$(git diff --name-only "${VERSION}" HEAD)
+          allowed=$'Dockerfile-s390x\n.github/workflows/build-images-s390x-mirror.yaml'
+          if [ -n "$(comm -23 <(echo "$changed" | sort) <(echo "$allowed" | sort))" ]; then
+            echo "branch diverges from ${VERSION} beyond the mirror files:" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
+          # REGISTRY is baked into buildinfo.ImageRegistry and drives the
+          # default image in `velero install`; keep upstream's value so all
+          # three arches behave identically.
+          docker buildx build \
+            --platform linux/s390x \
+            --provenance=false --sbom=false \
+            -f Dockerfile-s390x \
+            --build-arg PKG="${PKG}" \
+            --build-arg BIN=velero \
+            --build-arg VERSION="${VERSION}" \
+            --build-arg GIT_SHA="${GIT_SHA}" \
+            --build-arg GIT_TREE_STATE=clean \
+            --build-arg REGISTRY=velero \
+            -t "${TARGET_REGISTRY}/${IMAGE}:${VERSION}-s390x" \
+            --push .
+
+      - name: Create multiarch manifest (upstream legs + our s390x)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "${TARGET_REGISTRY}/${IMAGE}:${VERSION}" \
+            "${UPSTREAM_REGISTRY}/${IMAGE}:${VERSION}" \
+            "${TARGET_REGISTRY}/${IMAGE}:${VERSION}-s390x"
+
+          digest=$(docker buildx imagetools inspect \
+            "${TARGET_REGISTRY}/${IMAGE}:${VERSION}" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "${TARGET_REGISTRY}/${IMAGE}:${VERSION}@${digest}" \
+            | tee image-digest-${IMAGE}-${VERSION}.txt
+
+      - name: Verify upstream legs were re-referenced, not rebuilt
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          up=$(docker buildx imagetools inspect --raw "${UPSTREAM_REGISTRY}/${IMAGE}:${VERSION}")
+          ours=$(docker buildx imagetools inspect --raw "${TARGET_REGISTRY}/${IMAGE}:${VERSION}")
+          for p in amd64 arm64; do
+            a=$(echo "$up"   | jq -r --arg p "$p" '.manifests[]|select(.platform.os=="linux" and .platform.architecture==$p)|.digest')
+            b=$(echo "$ours" | jq -r --arg p "$p" '.manifests[]|select(.platform.os=="linux" and .platform.architecture==$p)|.digest')
+            [ -n "$a" ] && [ "$a" = "$b" ] || { echo "linux/$p digest drifted: upstream=$a ours=$b" >&2; exit 1; }
+            echo "linux/$p matches upstream: $a"
+          done
+          echo "$ours" | jq -e '[.manifests[]|select(.platform.architecture=="s390x")]|length==1' >/dev/null
+          echo "linux/s390x present"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-digest-velero-s390x-mirror
+          path: image-digest-*.txt
